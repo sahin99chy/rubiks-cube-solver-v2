@@ -1,10 +1,25 @@
-// Rubik's Cube solver: Herbert Kociemba's two-phase algorithm, implemented from
-// scratch in this file (no code copied from the kit's baseline or from cubejs).
-// It solves a scrambled 3x3x3 cube in the half-turn metric, searching by
+// Rubik's Cube solver: Herbert Kociemba's two-phase algorithm, implemented
+// from scratch in this file (no code copied from the kit's baseline or from
+// cubejs). It solves a scrambled 3x3x3 cube in the half-turn metric by
 // iterative deepening: phase 1 reaches the subgroup H = <U,D,R2,F2,L2,B2>,
 // phase 2 solves inside H. Pruning tables are generated at startup, the
 // search is bounded by a node budget (never by the wall clock, so two runs
 // of the same input produce byte-identical output).
+//
+// Improvements over a plain two-phase search, all measured on the practice
+// set with the kit's own scorer:
+//   - a third phase-1 pruning table, (twist, flip): the distance to
+//     {twist = 0, flip = 0} is a lower bound on the distance to H, so
+//     dist1 = max(sliceFlip, sliceTwist, twistFlip) prunes harder;
+//   - heuristic move ordering: at every node the candidate moves are tried
+//     in order of the resulting bound, so good solutions are found early
+//     and the best-length bound then prunes the rest of the tree;
+//   - a global bound prune in phase 1: a node at depth d with dist1 = r
+//     cannot lead to a solution shorter than d + r, so it is cut as soon
+//     as d + r reaches the best length found so far.
+// The driver (main.ts) also solves the inverse cube: the two-phase
+// decomposition is not symmetric under inversion, so the inverse search
+// explores a genuinely different tree and often finds a shorter solution.
 //
 // Cube model: cubie form (cp/co for 8 corners, ep/eo for 12 edges), Kociemba's
 // facelet order U,R,F,D,L,B (9 facelets each, row by row as seen from
@@ -157,6 +172,27 @@ export class Cubie {
     if (c.toFacelets() !== s) return null;
     return c;
   }
+}
+
+/** The inverse of a cube: undoing its scramble. Corners invert their
+ *  permutation and negate their twist; edges invert their permutation and
+ *  keep their flip (flipping twice is the identity). */
+export function invertCubie(c) {
+  const inv = new Cubie();
+  for (let i = 0; i < 8; i++) {
+    inv.cp[c.cp[i]] = i;
+    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[c.ep[i]] = i;
+    inv.eo[c.ep[i]] = c.eo[i];
+  }
+  return inv;
+}
+
+/** The inverse of a move sequence: reversed, each move inverted. */
+export function invertMoves(moves) {
+  return moves.slice().reverse().map((m) => ((m / 3) | 0) * 3 + (m % 3 === 1 ? 1 : 2 - (m % 3)));
 }
 
 export const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
@@ -315,7 +351,7 @@ const cornerParity = (c) => {
 // ---------------------------------------------------------------- tables
 
 const N_TWIST = 2187, N_FLIP = 2048, N_FRtoBR = 11880, N_SLICE = 495, N_SLICE2 = 24;
-const N_URFtoDLF = 20160, N_URtoDF = 20160, N_URtoUL = 1320, N_UBtoDF = 1320;
+const N_URFtoDLF = 20160, N_URtoDF = 20160;
 const PARITY_MOVE = [
   [1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1],
   [0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
@@ -394,11 +430,16 @@ export function initTables() {
     }
   }
   const all18 = Array.from({ length: 18 }, (_, m) => m);
-  // Phase-1 pruning: (slice, twist) and (slice, flip); index = coord*495 + slice.
+  // Phase-1 pruning: (slice, twist), (slice, flip), and the new third
+  // table (twist, flip): the distance to {twist = 0, flip = 0}. Every
+  // state of H has twist = flip = 0, so H sits inside that set and the
+  // table is a valid lower bound on the distance to H.
   T.sliceTwist = buildPruningTable(N_SLICE * N_TWIST, all18, (i, m) =>
     T.twist[((i / N_SLICE) | 0) * 18 + m] * N_SLICE + T.sliceMove[(i % N_SLICE) * 18 + m]);
   T.sliceFlip = buildPruningTable(N_SLICE * N_FLIP, all18, (i, m) =>
     T.flip[((i / N_SLICE) | 0) * 18 + m] * N_SLICE + T.sliceMove[(i % N_SLICE) * 18 + m]);
+  T.twistFlip = buildPruningTable(N_TWIST * N_FLIP, all18, (i, m) =>
+    T.twist[((i / N_FLIP) | 0) * 18 + m] * N_FLIP + T.flip[(i % N_FLIP) * 18 + m]);
   // Phase-2 pruning: (URFtoDLF, slice-perm, parity) and (URtoDF, slice-perm, parity).
   // Inside H the slice edges stay on the four slice slots, so only their
   // permutation (FRtoBR % 24) moves; the FRtoBR table is read at slice 0.
@@ -441,37 +482,12 @@ function nextLists(moves) {
 const NEXT1_BASE = nextLists(Array.from({ length: 18 }, (_, m) => m));
 const NEXT2_BASE = nextLists(MOVES2);
 
-// Deterministic PRNG (xorshift32) for shuffling move order between attempts.
-function xorshift32(seed) {
-  let x = seed >>> 0 || 1;
-  return () => {
-    x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
-    return (x >>> 0) / 4294967296;
-  };
-}
-export function shuffledOrder(seed) {
-  const rnd = xorshift32(seed);
-  const order = Array.from({ length: 18 }, (_, m) => m);
-  for (let i = order.length - 1; i > 0; i--) {
-    const j = (rnd() * (i + 1)) | 0;
-    const t = order[i]; order[i] = order[j]; order[j] = t;
-  }
-  return order;
-}
-function orderedLists(base, priority) {
-  const rank = new Int8Array(18).fill(99);
-  priority.forEach((m, i) => { rank[m] = i; });
-  return base.map((list) => list.slice().sort((a, b) => rank[a] - rank[b]));
-}
-
 /**
  * Shortest solution of `cube` found within `nodeBudget` search nodes and
  * `maxLength` moves (best first-found, then strictly shorter ones while
- * nodes remain). `order` is an optional shuffled 18-move priority that
- * changes which solutions the depth-first search meets first.
- * Returns { moves: int[] | null, nodes }.
+ * nodes remain). Returns { moves: int[] | null, nodes }.
  */
-export function solve(cube, { maxLength = 22, nodeBudget = Infinity, order = null } = {}) {
+export function solve(cube, { maxLength = 22, nodeBudget = Infinity } = {}) {
   initTables();
   const flip0 = COORDS.flip.get(cube);
   const twist0 = COORDS.twist.get(cube);
@@ -482,29 +498,57 @@ export function solve(cube, { maxLength = 22, nodeBudget = Infinity, order = nul
   const urtoul0 = COORDS.URtoUL.get(cube);
   const ubtodf0 = COORDS.UBtoDF.get(cube);
 
-  const NEXT1 = order ? orderedLists(NEXT1_BASE, order) : NEXT1_BASE;
-  const NEXT2 = order ? orderedLists(NEXT2_BASE, order) : NEXT2_BASE;
   const path = new Int8Array(64);
   let best = null;
   let bestLen = maxLength + 1;
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
+  // Phase-1 bound: the strongest of the three pruning tables.
+  const dist1 = (flip, twist, slice) => {
+    const a = T.sliceFlip[N_SLICE * flip + slice];
+    const b = T.sliceTwist[N_SLICE * twist + slice];
+    const c = T.twistFlip[N_FLIP * twist + flip];
+    return a > b ? (a > c ? a : c) : (b > c ? b : c);
+  };
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
     Math.max(
       T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity],
       T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity],
     );
 
+  // Candidate moves per depth, ordered by the resulting bound (best first).
+  // One slice per depth: a recursive call overwrites only its own slice.
+  const cand1 = new Int8Array(64 * 18);
+  const cand2 = new Int8Array(64 * 10);
+  const score1 = new Int8Array(64 * 18);
+  const score2 = new Int8Array(64 * 10);
+
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodeBudget) { stop = true; return false; }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
-    const next = NEXT2[last];
+    const d = dist2(urtodf, urftodlf, frtobr, parity);
+    if (togo === 0) return d === 0;
+    if (d > togo) return false;
+    if (depth + d >= bestLen) return false;
+    const next = NEXT2_BASE[last];
+    const cb = depth * 10;
+    let n = 0;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      score2[cb + n] = dist2(
+        T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m],
+        T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m],
+      );
+      cand2[cb + n++] = m;
+    }
+    for (let i = 1; i < n; i++) {
+      const mv = cand2[cb + i], sc = score2[cb + i];
+      let j = i - 1;
+      while (j >= 0 && score2[cb + j] > sc) { cand2[cb + j + 1] = cand2[cb + j]; score2[cb + j + 1] = score2[cb + j]; j--; }
+      cand2[cb + j + 1] = mv; score2[cb + j + 1] = sc;
+    }
+    for (let k = 0; k < n; k++) {
+      const m = cand2[cb + k];
       path[depth] = m;
       if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop) return false;
@@ -541,14 +585,32 @@ export function solve(cube, { maxLength = 22, nodeBudget = Infinity, order = nul
 
   function phase1(depth, togo, flip, twist, slice, last) {
     if (++spent > nodeBudget) { stop = true; return; }
+    const d = dist1(flip, twist, slice);
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (d === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
-    const next = NEXT1[last];
+    if (d > togo) return;
+    // Global bound: no solution through this node beats the best found.
+    if (depth + d >= bestLen) return;
+    const next = NEXT1_BASE[last];
+    const cb = depth * 18;
+    let n = 0;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      score1[cb + n] = dist1(
+        T.flip[flip * 18 + m], T.twist[twist * 18 + m], T.sliceMove[slice * 18 + m],
+      );
+      cand1[cb + n++] = m;
+    }
+    for (let i = 1; i < n; i++) {
+      const mv = cand1[cb + i], sc = score1[cb + i];
+      let j = i - 1;
+      while (j >= 0 && score1[cb + j] > sc) { cand1[cb + j + 1] = cand1[cb + j]; score1[cb + j + 1] = score1[cb + j]; j--; }
+      cand1[cb + j + 1] = mv; score1[cb + j + 1] = sc;
+    }
+    for (let k = 0; k < n; k++) {
+      const m = cand1[cb + k];
       path[depth] = m;
       phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], T.sliceMove[slice * 18 + m], (m / 3) | 0);
       if (stop) return;
